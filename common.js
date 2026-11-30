@@ -7,8 +7,8 @@
 // de sécurité de ce modèle (clé publique Supabase + RPC).
 // =====================================================================
 
-const SUPABASE_URL = 'https://hvumajktloocqtoedvkg.supabase.co/rest/v1';
-const SUPABASE_KEY = 'sb_publishable_sp55jxKjedJXmPgoZDqJzw_mp5I3Q0o';
+const SUPABASE_URL = 'https://dmngeqhefpwnmvvsyffx.supabase.co/rest/v1';
+const SUPABASE_KEY = 'sb_publishable_bMFQhMTsh7N3xs8UoQLgTw_0g0T-ZHS';
 
 const SUPA_HEADERS = {
   'apikey': SUPABASE_KEY,
@@ -166,6 +166,24 @@ function initThemeToggle() {
 // --- Formatage Ryos ---
 function formatRyos(n) {
   return new Intl.NumberFormat('fr-FR').format(Math.round(n)) + ' ₽';
+}
+
+// --- Journal d'activité (table "logs", voir db_export/11_migration_logs.sql) ---
+// Fire-and-forget : une erreur de log ne doit jamais casser l'action
+// métier qui vient de réussir. On avale l'erreur et on log en console.
+async function recordLog(action, { acteurId = null, acteurNom = 'Système', acteurRole = null, cible = null, details = null } = {}) {
+  try {
+    await supaPost('logs', {
+      acteur_id: acteurId,
+      acteur_nom: acteurNom,
+      acteur_role: acteurRole,
+      action,
+      cible,
+      details
+    }, true);
+  } catch (e) {
+    console.error('Log non enregistré (table "logs" absente ?) :', e);
+  }
 }
 
 // --- Badge de jugement (❌ / ✅ / ⏳) ---
