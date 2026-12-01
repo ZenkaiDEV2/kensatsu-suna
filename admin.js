@@ -22,12 +22,13 @@ const PERMISSION_ACTIONS = [
   { key: 'marquer_paye', label: 'Marquer payé / impayé' },
   { key: 'supprimer_infraction', label: 'Supprimer une infraction / plainte' },
   { key: 'acces_dossiers', label: 'Créer / gérer les dossiers d\'enquête' },
+  { key: 'acces_formations', label: 'Créer / gérer les formations' },
   { key: 'acces_gerance', label: 'Accéder à la gérance' },
   { key: 'gerer_agents', label: 'Gérer les agents (grades, activation, suppression)' }
 ];
 const PERMISSION_DEFAULTS = {
   emettre_amende: true, marquer_paye: true, supprimer_infraction: false,
-  acces_dossiers: false, acces_gerance: false, gerer_agents: false
+  acces_dossiers: false, acces_formations: false, acces_gerance: false, gerer_agents: false
 };
 
 // Vérifie l'accès gérance pour un rôle donné, avec repli sur l'ancien
@@ -51,10 +52,11 @@ async function loadMyPermissions() {
     if (rows.length === 0) throw new Error('vide');
     const map = { ...PERMISSION_DEFAULTS };
     rows.forEach(r => { map[r.action] = r.allowed; });
+    if (ADMIN_ROLES.includes(currentUser.role) && !rows.some(r => r.action === 'acces_formations')) map.acces_formations = true;
     currentPermissions = map;
   } catch (e) {
     const fallback = { ...PERMISSION_DEFAULTS };
-    if (ADMIN_ROLES.includes(currentUser.role)) { fallback.gerer_agents = true; fallback.acces_gerance = true; fallback.supprimer_infraction = true; }
+    if (ADMIN_ROLES.includes(currentUser.role)) { fallback.gerer_agents = true; fallback.acces_formations = true; fallback.acces_gerance = true; fallback.supprimer_infraction = true; }
     currentPermissions = fallback;
   }
 }
@@ -68,6 +70,7 @@ const ACTION_LABELS = {
   'connexion': 'Connexion à la gérance',
   'agent.role_change': 'Changement de rôle',
   'agent.specialisation': 'Spécialisation enquêteur',
+  'agent.formateur': 'Grade formateur',
   'agent.statut': 'Activation / désactivation',
   'agent.suppression': 'Suppression d\'agent',
   'permission.modification': 'Modification d\'une permission',
@@ -86,6 +89,9 @@ const ACTION_LABELS = {
   'dossier.creation': 'Dossier d\'enquête ouvert',
   'dossier.statut': 'Changement de statut de dossier',
   'dossier.suppression': 'Suppression d\'un dossier',
+  'formation.creation': 'Formation créée',
+  'formation.statut': 'Changement de statut de formation',
+  'formation.suppression': 'Suppression d\'une formation',
   'agent.inscription': 'Inscription d\'un nouvel agent'
 };
 
@@ -204,6 +210,11 @@ async function loadStats() {
     } catch (e) { document.getElementById('stat-total-dossiers').textContent = '—'; }
 
     try {
+      const formations = await supaGet('formations', 'select=id');
+      document.getElementById('stat-total-formations').textContent = formations.length;
+    } catch (e) { document.getElementById('stat-total-formations').textContent = '—'; }
+
+    try {
       const plaintes = await supaGet('plaintes', 'select=id');
       document.getElementById('stat-total-plaintes').textContent = plaintes.length;
     } catch (e) { document.getElementById('stat-total-plaintes').textContent = '—'; }
@@ -226,16 +237,18 @@ async function loadAgents() {
       const tr = document.createElement('tr');
       const options = ROLE_ORDER.map(r => `<option value="${r}"${a.role === r ? ' selected' : ''}>${ROLE_LABELS[r]}</option>`).join('');
       const isEnqueteur = Array.isArray(a.specialisations) && a.specialisations.includes('enquete');
+      const isFormateur = Array.isArray(a.specialisations) && a.specialisations.includes('formateur');
       tr.innerHTML = editable ? `
         <td>${agentChip(a.prenom, a.nom)}</td>
         <td><span class="role-badge ${a.role}">${ROLE_LABELS[a.role] || a.role}</span></td>
         <td><select class="role-select" data-id="${a.id}">${options}</select></td>
         <td style="text-align:center;"><input type="checkbox" class="specialisation-check" data-id="${a.id}"${isEnqueteur ? ' checked' : ''}></td>
+        <td style="text-align:center;"><input type="checkbox" class="formateur-check" data-id="${a.id}"${isFormateur ? ' checked' : ''}></td>
         <td><button class="btn-toggle-actif ${a.actif ? '' : 'inactif'}" data-id="${a.id}" data-actif="${a.actif}">${a.actif ? 'Actif' : 'Désactivé'}</button></td>
         <td><button class="btn-delete-agent" data-id="${a.id}" data-nom="${escapeHtml(a.prenom)} ${escapeHtml(a.nom)}">Supprimer</button></td>` : `
         <td>${agentChip(a.prenom, a.nom)}</td>
         <td><span class="role-badge ${a.role}">${ROLE_LABELS[a.role] || a.role}</span></td>
-        <td colspan="4" style="color:var(--text-light);">Lecture seule — permission "Gérer les agents" requise</td>`;
+        <td colspan="5" style="color:var(--text-light);">Lecture seule — permission "Gérer les agents" requise</td>`;
       tbody.appendChild(tr);
     });
     if (!editable) return;
@@ -265,9 +278,27 @@ async function loadAgents() {
         const agent = agentsList.find(x => x.id === id);
         const nomAgent = agent ? `${agent.prenom} ${agent.nom}` : id;
         try {
-          await supaPatch('agents', `id=eq.${id}`, { specialisations: chk.checked ? ['enquete'] : [] }, true);
+          const autres = (agent && Array.isArray(agent.specialisations) ? agent.specialisations : []).filter(x => x !== 'enquete');
+          const specs = chk.checked ? [...autres, 'enquete'] : autres;
+          await supaPatch('agents', `id=eq.${id}`, { specialisations: specs }, true);
+          if (agent) agent.specialisations = specs;
           logAdmin('agent.specialisation', nomAgent, { enqueteur: chk.checked });
         } catch (e) { console.error(e); }
+      });
+    });
+
+    tbody.querySelectorAll('.formateur-check').forEach(chk => {
+      chk.addEventListener('change', async () => {
+        const id = chk.dataset.id;
+        const agent = agentsList.find(x => x.id === id);
+        const nomAgent = agent ? `${agent.prenom} ${agent.nom}` : id;
+        try {
+          const autres = (agent && Array.isArray(agent.specialisations) ? agent.specialisations : []).filter(x => x !== 'formateur');
+          const specs = chk.checked ? [...autres, 'formateur'] : autres;
+          await supaPatch('agents', `id=eq.${id}`, { specialisations: specs }, true);
+          if (agent) agent.specialisations = specs;
+          logAdmin('agent.formateur', nomAgent, { formateur: chk.checked });
+        } catch (e) { console.error(e); chk.checked = !chk.checked; }
       });
     });
 
@@ -638,8 +669,8 @@ async function loadPermissionsTable() {
 
   const current = {};
   ROLE_ORDER.forEach(r => { current[r] = { ...PERMISSION_DEFAULTS }; });
-  if (ADMIN_ROLES.includes('co_gerant')) { current.co_gerant.acces_gerance = true; current.co_gerant.gerer_agents = true; current.co_gerant.supprimer_infraction = true; }
-  current.gerant = { emettre_amende: true, marquer_paye: true, supprimer_infraction: true, acces_dossiers: true, acces_gerance: true, gerer_agents: true };
+  if (ADMIN_ROLES.includes('co_gerant')) { current.co_gerant.acces_formations = true; current.co_gerant.acces_gerance = true; current.co_gerant.gerer_agents = true; current.co_gerant.supprimer_infraction = true; }
+  current.gerant = { emettre_amende: true, marquer_paye: true, supprimer_infraction: true, acces_dossiers: true, acces_formations: true, acces_gerance: true, gerer_agents: true };
   rows.forEach(r => { if (current[r.role]) current[r.role][r.action] = r.allowed; });
 
   body.innerHTML = '';
