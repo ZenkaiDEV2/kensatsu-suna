@@ -43,6 +43,7 @@ const PERMISSION_DEFAULTS = {
   marquer_paye: true,
   supprimer_infraction: false,
   acces_dossiers: false,
+  acces_formations: false,
   acces_gerance: false,
   gerer_agents: false
 };
@@ -55,6 +56,8 @@ async function loadPermissions() {
     if (rows.length === 0) throw new Error('table permissions vide/absente');
     const map = { ...PERMISSION_DEFAULTS };
     rows.forEach(r => { map[r.action] = r.allowed; });
+    // Formations : co-gérant autorisé par défaut tant que la gérance n'a rien configuré
+    if (ADMIN_ROLES.includes(currentUser.role) && !rows.some(r => r.action === 'acces_formations')) map.acces_formations = true;
     currentPermissions = map;
   } catch (e) {
     // La table n'existe pas encore (migration pas encore exécutée) : on
@@ -63,6 +66,7 @@ async function loadPermissions() {
     const fallback = { ...PERMISSION_DEFAULTS };
     if (ADMIN_ROLES.includes(currentUser.role)) {
       fallback.supprimer_infraction = true;
+      fallback.acces_formations = true;
       fallback.acces_gerance = true;
       fallback.gerer_agents = true;
     }
@@ -224,6 +228,7 @@ async function showDashboard() {
   await loadPermissions();
   document.getElementById('gerance-link').style.display = can('acces_gerance') ? 'inline-flex' : 'none';
   document.getElementById('dossiers-nav').style.display = (hasSpecialisation('enquete') || can('acces_dossiers')) ? 'inline-flex' : 'none';
+  document.getElementById('formations-nav').style.display = (hasSpecialisation('formateur') || can('acces_formations')) ? 'inline-flex' : 'none';
   updateClock();
   clockInterval = setInterval(updateClock, 1000);
   showGroup('service');
@@ -242,6 +247,7 @@ function showGroup(name) {
   if (name === 'historique') loadHistorique();
   if (name === 'registre') loadRegistreCasiers();
   if (name === 'dossiers') loadDossiers();
+  if (name === 'formations') loadFormations();
   if (name === 'service') loadServiceList();
   if (name === 'plaintes') loadPlaintes();
 }
@@ -974,6 +980,21 @@ async function handleIncomingImageFile(file) {
     return true;
   }
 
+  const formationOverlay = document.getElementById('formation-modal-overlay');
+  if (formationOverlay && !formationOverlay.classList.contains('hidden') && openFormationId) {
+    const zone = document.getElementById('formation-photo-add-zone');
+    if (zone) zone.textContent = '...';
+    try {
+      const dataUrl = await resizeImageToDataUrl(file, 500);
+      await supaPost('formation_photos', { formation_id: openFormationId, photo_data: dataUrl }, true);
+      loadFormationGallery(openFormationId);
+    } catch (err) {
+      console.error(err);
+      if (zone) zone.textContent = 'Erreur';
+    }
+    return true;
+  }
+
   const plaintesPanel = document.querySelector('.group-panel[data-group="plaintes"]');
   if (plaintesPanel && plaintesPanel.classList.contains('active')) {
     const hint = document.getElementById('plainte-photo-hint');
@@ -1542,5 +1563,200 @@ async function loadDossierGallery(id) {
     wrap.appendChild(addZone);
   } catch (e) { console.error(e); }
 }
+
+// ── Formations (même système que les dossiers d'enquête) ──
+const FORMATION_STATUT_LABELS = { ouvert: 'Planifiée', en_cours: 'En cours', clos: 'Terminée' };
+
+document.getElementById('formation-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const titre = document.getElementById('formation-titre').value.trim();
+  if (!titre) return;
+  const submitBtn = e.target.querySelector('button[type="submit"]');
+  submitBtn.disabled = true;
+  try {
+    await supaPost('formations', {
+      titre,
+      stagiaire_nom: document.getElementById('formation-stagiaire').value.trim() || null,
+      description: document.getElementById('formation-description').value.trim() || null,
+      statut: document.getElementById('formation-statut').value,
+      created_by: currentUser.id
+    }, true);
+    logAction('formation.creation', titre);
+    document.getElementById('formation-form').reset();
+    loadFormations();
+  } catch (err) {
+    console.error(err);
+  } finally {
+    submitBtn.disabled = false;
+  }
+});
+
+let formationsCache = [];
+let openFormationId = null;
+
+async function loadFormations() {
+  const ul = document.getElementById('formations-list');
+  ul.innerHTML = '<li class="list-empty">Chargement...</li>';
+  try {
+    const rows = await supaGet('formations', 'select=*,agents(nom,prenom)&order=created_at.desc');
+    formationsCache = rows;
+    ul.innerHTML = '';
+    if (rows.length === 0) {
+      ul.innerHTML = '<li class="list-empty">Aucune formation pour le moment</li>';
+      return;
+    }
+    rows.forEach(d => {
+      const li = document.createElement('li');
+      const date = new Date(d.created_at).toLocaleDateString('fr-FR', { day: '2-digit', month: '2-digit', year: 'numeric' });
+      li.className = 'dossier-folder';
+      li.innerHTML = `
+        <span class="dossier-folder-ico"><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7a2 2 0 0 1 2-2h4l2 2h6a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2Z"/></svg></span>
+        <div class="dossier-folder-info">
+          <div class="infraction-titre">${escapeHtml(d.titre)}</div>
+          <div class="infraction-meta">${d.stagiaire_nom ? escapeHtml(d.stagiaire_nom) + ' · ' : ''}${date}</div>
+        </div>
+        <span class="tag dossier-statut-tag dossier-statut-${d.statut}">${FORMATION_STATUT_LABELS[d.statut] || d.statut}</span>`;
+      li.addEventListener('click', () => openFormationModal(d.id));
+      ul.appendChild(li);
+    });
+  } catch (e) {
+    console.error(e);
+    ul.innerHTML = '<li class="list-empty">Erreur de chargement des formations</li>';
+  }
+}
+
+async function openFormationModal(id) {
+  const d = formationsCache.find(x => x.id === id);
+  if (!d) return;
+  openFormationId = id;
+  const date = new Date(d.created_at).toLocaleDateString('fr-FR', { day: '2-digit', month: '2-digit', year: 'numeric' });
+  const auteur = d.agents ? `${d.agents.prenom} ${d.agents.nom}` : 'agent supprimé';
+  document.getElementById('formation-modal-titre').textContent = d.titre;
+  document.getElementById('formation-modal-meta').textContent = `${d.stagiaire_nom ? d.stagiaire_nom + ' · ' : ''}Créée le ${date} par ${auteur}`;
+  document.getElementById('formation-modal-statut').value = d.statut;
+  document.getElementById('formation-modal-description').textContent = d.description || 'Aucune description.';
+  document.getElementById('formation-note-form').reset();
+  document.getElementById('formation-modal-overlay').classList.remove('hidden');
+  await Promise.all([loadFormationNotes(id), loadFormationGallery(id)]);
+}
+
+document.getElementById('formation-modal-close').addEventListener('click', () => {
+  document.getElementById('formation-modal-overlay').classList.add('hidden');
+  openFormationId = null;
+});
+
+document.getElementById('formation-modal-statut').addEventListener('change', async (e) => {
+  if (!openFormationId) return;
+  try {
+    const formation = formationsCache.find(d => d.id === openFormationId);
+    await supaPatch('formations', `id=eq.${openFormationId}`, { statut: e.target.value, updated_at: new Date().toISOString() }, true);
+    logAction('formation.statut', formation ? formation.titre : openFormationId, { statut: e.target.value });
+    loadFormations();
+  } catch (err) { console.error(err); }
+});
+
+document.getElementById('formation-delete-btn').addEventListener('click', async () => {
+  if (!openFormationId) return;
+  if (!confirm('Supprimer définitivement cette formation (notes et photos incluses) ?')) return;
+  try {
+    const formation = formationsCache.find(d => d.id === openFormationId);
+    await supaDelete('formations', `id=eq.${openFormationId}`);
+    logAction('formation.suppression', formation ? formation.titre : openFormationId);
+    document.getElementById('formation-modal-overlay').classList.add('hidden');
+    openFormationId = null;
+    loadFormations();
+  } catch (err) { console.error(err); }
+});
+
+async function loadFormationNotes(id) {
+  const ul = document.getElementById('formation-notes-list');
+  ul.innerHTML = '<li class="list-empty">Chargement...</li>';
+  try {
+    const notes = await supaGet('formation_notes', `formation_id=eq.${id}&select=*,agents(nom,prenom)&order=created_at.desc`);
+    ul.innerHTML = '';
+    if (notes.length === 0) {
+      ul.innerHTML = '<li class="list-empty">Aucune note pour le moment</li>';
+      return;
+    }
+    notes.forEach(n => {
+      const li = document.createElement('li');
+      const date = new Date(n.created_at).toLocaleString('fr-FR', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+      const auteur = n.agents ? `${n.agents.prenom} ${n.agents.nom}` : 'agent supprimé';
+      li.innerHTML = `
+        <div class="infraction-meta">${date} · ${escapeHtml(auteur)}</div>
+        <div class="infraction-titre" style="font-weight:400;font-size:13.5px;">${escapeHtml(n.contenu)}</div>`;
+      ul.appendChild(li);
+    });
+  } catch (e) {
+    console.error(e);
+    ul.innerHTML = '<li class="list-empty">Erreur de chargement des notes</li>';
+  }
+}
+
+document.getElementById('formation-note-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  if (!openFormationId) return;
+  const contenu = document.getElementById('formation-note-contenu').value.trim();
+  if (!contenu) return;
+  const submitBtn = e.target.querySelector('button[type="submit"]');
+  submitBtn.disabled = true;
+  try {
+    await supaPost('formation_notes', { formation_id: openFormationId, contenu, agent_id: currentUser.id }, true);
+    document.getElementById('formation-note-form').reset();
+    loadFormationNotes(openFormationId);
+  } catch (err) {
+    console.error(err);
+  } finally {
+    submitBtn.disabled = false;
+  }
+});
+
+async function loadFormationGallery(id) {
+  const wrap = document.getElementById('formation-modal-gallery');
+  wrap.innerHTML = '';
+  try {
+    const photos = await supaGet('formation_photos', `formation_id=eq.${id}&select=id,photo_data&order=created_at.asc`);
+    photos.forEach(p => {
+      const item = document.createElement('div');
+      item.className = 'dossier-photo-item';
+      const img = document.createElement('img');
+      img.className = 'dossier-photo-thumb';
+      img.src = p.photo_data;
+      img.alt = 'Photo';
+      img.addEventListener('click', () => {
+        document.getElementById('photo-zoom-img').src = p.photo_data;
+        document.getElementById('photo-zoom-overlay').classList.remove('hidden');
+      });
+      const delBtn = document.createElement('button');
+      delBtn.className = 'dossier-photo-del';
+      delBtn.type = 'button';
+      delBtn.title = 'Supprimer cette photo';
+      delBtn.textContent = '×';
+      delBtn.addEventListener('click', async (ev) => {
+        ev.stopPropagation();
+        if (!confirm('Supprimer cette photo ?')) return;
+        try {
+          await supaDelete('formation_photos', `id=eq.${p.id}`);
+          loadFormationGallery(id);
+        } catch (err) { console.error(err); }
+      });
+      item.appendChild(img);
+      item.appendChild(delBtn);
+      wrap.appendChild(item);
+    });
+    const addZone = document.createElement('div');
+    addZone.className = 'dossier-photo-add';
+    addZone.id = 'formation-photo-add-zone';
+    addZone.title = 'Cliquer pour choisir une image, ou coller (Ctrl+V)';
+    addZone.textContent = '+ Photo';
+    addZone.addEventListener('click', () => {
+      addZone.classList.add('active');
+      addZone.textContent = 'Colle (Ctrl+V)';
+      document.getElementById('photo-file-input').click();
+    });
+    wrap.appendChild(addZone);
+  } catch (e) { console.error(e); }
+}
+
 
 initThemeToggle();
