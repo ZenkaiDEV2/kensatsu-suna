@@ -71,6 +71,8 @@ const ACTION_LABELS = {
   'agent.role_change': 'Changement de rôle',
   'agent.specialisation': 'Spécialisation enquêteur',
   'agent.formateur': 'Grade formateur',
+  'agent.formateur_sup': 'Grade formateur supplémentaire',
+  'agent.promotion_bloquee': 'Promotion refusée (cours manquants)',
   'agent.statut': 'Activation / désactivation',
   'agent.suppression': 'Suppression d\'agent',
   'permission.modification': 'Modification d\'une permission',
@@ -91,7 +93,10 @@ const ACTION_LABELS = {
   'dossier.suppression': 'Suppression d\'un dossier',
   'formation.creation': 'Formation créée',
   'formation.statut': 'Changement de statut de formation',
+  'formation.resultat': 'Résultat de formation mis à jour',
   'formation.suppression': 'Suppression d\'une formation',
+  'formation.type.creation': 'Type de formation créé',
+  'formation.type.suppression': 'Suppression d\'un type de formation',
   'agent.inscription': 'Inscription d\'un nouvel agent'
 };
 
@@ -169,6 +174,7 @@ function showAdmin() {
   loadServiceHistorique();
   loadPermissionsTable();
   loadLogs();
+  loadFormationsAdmin();
 }
 
 document.querySelectorAll('.snav').forEach(b => {
@@ -229,7 +235,16 @@ async function loadStats() {
 // --- Gestion des agents ---
 async function loadAgents() {
   try {
-    const agentsList = await supaGet('agents', 'select=id,nom,prenom,role,specialisations,actif&order=nom.asc,prenom.asc');
+    let agentsList;
+    let coursDispo = true;
+    try {
+      agentsList = await supaGet('agents', 'select=id,nom,prenom,role,specialisations,actif,cours1,cours2&order=nom.asc,prenom.asc');
+    } catch (e) {
+      // Colonnes cours1/cours2 absentes (12_migration_cours.sql pas exécutée) : la gérance reste accessible
+      console.error('Colonnes cours1/cours2 introuvables — exécute 12_migration_cours.sql. Le blocage de promotion est désactivé en attendant.', e);
+      coursDispo = false;
+      agentsList = await supaGet('agents', 'select=id,nom,prenom,role,specialisations,actif&order=nom.asc,prenom.asc');
+    }
     const tbody = document.getElementById('agents-body');
     tbody.innerHTML = '';
     const editable = can('gerer_agents');
@@ -238,20 +253,28 @@ async function loadAgents() {
       const options = ROLE_ORDER.map(r => `<option value="${r}"${a.role === r ? ' selected' : ''}>${ROLE_LABELS[r]}</option>`).join('');
       const isEnqueteur = Array.isArray(a.specialisations) && a.specialisations.includes('enquete');
       const isFormateur = Array.isArray(a.specialisations) && a.specialisations.includes('formateur');
+      const isFormateurSup = Array.isArray(a.specialisations) && a.specialisations.includes('formateur_sup');
       tr.innerHTML = editable ? `
         <td>${agentChip(a.prenom, a.nom)}</td>
         <td><span class="role-badge ${a.role}">${ROLE_LABELS[a.role] || a.role}</span></td>
         <td><select class="role-select" data-id="${a.id}">${options}</select></td>
         <td style="text-align:center;"><input type="checkbox" class="specialisation-check" data-id="${a.id}"${isEnqueteur ? ' checked' : ''}></td>
         <td style="text-align:center;"><input type="checkbox" class="formateur-check" data-id="${a.id}"${isFormateur ? ' checked' : ''}></td>
+        <td style="text-align:center;"><input type="checkbox" class="formateur-sup-check" data-id="${a.id}"${isFormateurSup ? ' checked' : ''}></td>
         <td><button class="btn-toggle-actif ${a.actif ? '' : 'inactif'}" data-id="${a.id}" data-actif="${a.actif}">${a.actif ? 'Actif' : 'Désactivé'}</button></td>
         <td><button class="btn-delete-agent" data-id="${a.id}" data-nom="${escapeHtml(a.prenom)} ${escapeHtml(a.nom)}">Supprimer</button></td>` : `
         <td>${agentChip(a.prenom, a.nom)}</td>
         <td><span class="role-badge ${a.role}">${ROLE_LABELS[a.role] || a.role}</span></td>
-        <td colspan="5" style="color:var(--text-light);">Lecture seule — permission "Gérer les agents" requise</td>`;
+        <td colspan="6" style="color:var(--text-light);">Lecture seule — permission "Gérer les agents" requise</td>`;
       tbody.appendChild(tr);
     });
     if (!editable) return;
+
+    if (!coursDispo) {
+      const warn = document.createElement('tr');
+      warn.innerHTML = '<td colspan="8" style="color:var(--text-light);">Colonnes cours1/cours2 introuvables — exécute 12_migration_cours.sql. En attendant, les promotions ne sont pas bloquées.</td>';
+      tbody.appendChild(warn);
+    }
 
     tbody.querySelectorAll('.role-select').forEach(sel => {
       sel.addEventListener('change', async () => {
@@ -259,8 +282,19 @@ async function loadAgents() {
         const role = sel.value;
         const agent = agentsList.find(x => x.id === id);
         const nomAgent = agent ? `${agent.prenom} ${agent.nom}` : id;
+        const ancienRole = agent ? agent.role : null;
+
+        // Promotion = passage à un grade supérieur : Cours 1 ET Cours 2 doivent être validés
+        const estPromotion = ancienRole && ROLE_ORDER.indexOf(role) > ROLE_ORDER.indexOf(ancienRole);
+        if (coursDispo && estPromotion && !(agent && agent.cours1 && agent.cours2)) {
+          const manquants = [!(agent && agent.cours1) && 'Cours 1', !(agent && agent.cours2) && 'Cours 2'].filter(Boolean).join(' + ');
+          alert(`Promotion refusée : ${nomAgent} n'a pas validé tous les cours (manquant : ${manquants}).`);
+          logAdmin('agent.promotion_bloquee', nomAgent, { de: ancienRole, vers: role, manquants });
+          sel.value = ancienRole;
+          return;
+        }
+
         try {
-          const ancienRole = agent ? agent.role : null;
           await supaPatch('agents', `id=eq.${id}`, { role }, true);
           logAdmin('agent.role_change', nomAgent, { ancien: ancienRole, nouveau: role });
           if (currentUser && id === currentUser.id) {
@@ -268,7 +302,7 @@ async function loadAgents() {
             saveSession(SESSION_KEY, currentUser);
           }
           loadAgents();
-        } catch (e) { console.error(e); }
+        } catch (e) { console.error(e); sel.value = ancienRole; }
       });
     });
 
@@ -298,6 +332,21 @@ async function loadAgents() {
           await supaPatch('agents', `id=eq.${id}`, { specialisations: specs }, true);
           if (agent) agent.specialisations = specs;
           logAdmin('agent.formateur', nomAgent, { formateur: chk.checked });
+        } catch (e) { console.error(e); chk.checked = !chk.checked; }
+      });
+    });
+
+    tbody.querySelectorAll('.formateur-sup-check').forEach(chk => {
+      chk.addEventListener('change', async () => {
+        const id = chk.dataset.id;
+        const agent = agentsList.find(x => x.id === id);
+        const nomAgent = agent ? `${agent.prenom} ${agent.nom}` : id;
+        try {
+          const autres = (agent && Array.isArray(agent.specialisations) ? agent.specialisations : []).filter(x => x !== 'formateur_sup');
+          const specs = chk.checked ? [...autres, 'formateur_sup'] : autres;
+          await supaPatch('agents', `id=eq.${id}`, { specialisations: specs }, true);
+          if (agent) agent.specialisations = specs;
+          logAdmin('agent.formateur_sup', nomAgent, { formateur_sup: chk.checked });
         } catch (e) { console.error(e); chk.checked = !chk.checked; }
       });
     });
@@ -767,6 +816,112 @@ async function loadLogs() {
     hint.style.display = 'block';
     hint.textContent = `Erreur de chargement du journal : ${e.raw || e.message || e}. Vérifie que db_export/11_migration_logs.sql a bien été exécuté.`;
   }
+}
+
+// =====================================================================
+// --- Gestion des formations (catalogue de types + répartition) ---
+// =====================================================================
+// Le catalogue des types se gère désormais depuis le registre (app.js,
+// réservé aux formateurs haut gradés) — la gérance se contente de lire
+// la table pour nommer les types dans les tableaux de répartition.
+let formationTypesAdminCache = [];
+
+async function loadFormationsAdmin() {
+  const hint = document.getElementById('formation-types-missing-hint');
+  try {
+    const [types, formations] = await Promise.all([
+      supaGet('formation_types', 'select=*&order=ordre.asc,nom.asc'),
+      supaGet('formations', 'select=id,statut,type_id,participants,created_by,agents(nom,prenom)')
+    ]);
+    formationTypesAdminCache = types;
+    hint.style.display = 'none';
+    renderFormationStats(types, formations);
+  } catch (e) {
+    console.error('Module formations indisponible (migration_formations.sql pas encore exécutée ?)', e);
+    hint.style.display = 'block';
+  }
+}
+
+function renderFormationStats(types, formations) {
+  const byStatut = { ouvert: 0, en_cours: 0, clos: 0, annule: 0 };
+  let totalParticipations = 0;
+  let totalValidations = 0;
+  const parType = {};
+  const parFormateur = {};
+  const parAgent = {};
+
+  formations.forEach(f => {
+    byStatut[f.statut] = (byStatut[f.statut] || 0) + 1;
+
+    const typeKey = f.type_id || '__sans_type__';
+    if (!parType[typeKey]) {
+      parType[typeKey] = { nom: f.type_id ? ((types.find(t => t.id === f.type_id) || {}).nom || 'Type supprimé') : 'Sans type', total: 0, ouvert: 0, en_cours: 0, clos: 0, annule: 0 };
+    }
+    parType[typeKey].total++;
+    parType[typeKey][f.statut] = (parType[typeKey][f.statut] || 0) + 1;
+
+    const formateurNom = f.agents ? `${f.agents.prenom} ${f.agents.nom}` : 'Agent supprimé';
+    const formateurKey = f.created_by || formateurNom;
+    if (!parFormateur[formateurKey]) parFormateur[formateurKey] = { nom: formateurNom, formations: 0, participants: 0 };
+    parFormateur[formateurKey].formations++;
+
+    const participants = Array.isArray(f.participants) ? f.participants : [];
+    parFormateur[formateurKey].participants += participants.length;
+    totalParticipations += participants.length;
+
+    participants.forEach(p => {
+      if (!parAgent[p.agent_id]) parAgent[p.agent_id] = { nom: p.nom_complet, suivies: 0, valide: 0, echoue: 0, en_attente: 0 };
+      parAgent[p.agent_id].suivies++;
+      const resultat = p.resultat || 'en_attente';
+      parAgent[p.agent_id][resultat] = (parAgent[p.agent_id][resultat] || 0) + 1;
+      if (resultat === 'valide') totalValidations++;
+    });
+  });
+
+  document.getElementById('fstat-planifiees').textContent = byStatut.ouvert;
+  document.getElementById('fstat-en-cours').textContent = byStatut.en_cours;
+  document.getElementById('fstat-terminees').textContent = byStatut.clos;
+  document.getElementById('fstat-annulees').textContent = byStatut.annule;
+  document.getElementById('fstat-participations').textContent = totalParticipations;
+  document.getElementById('fstat-validations').textContent = totalValidations;
+
+  const typeBody = document.getElementById('formation-par-type-body');
+  const typeRows = Object.values(parType).sort((a, b) => b.total - a.total);
+  typeBody.innerHTML = typeRows.length === 0
+    ? '<tr><td colspan="6" class="empty-row">Aucune formation pour le moment</td></tr>'
+    : typeRows.map(t => `
+      <tr>
+        <td>${escapeHtml(t.nom)}</td>
+        <td>${t.total}</td>
+        <td>${t.ouvert || 0}</td>
+        <td>${t.en_cours || 0}</td>
+        <td>${t.clos || 0}</td>
+        <td>${t.annule || 0}</td>
+      </tr>`).join('');
+
+  const formateurBody = document.getElementById('formation-par-formateur-body');
+  const formateurRows = Object.values(parFormateur).sort((a, b) => b.formations - a.formations);
+  formateurBody.innerHTML = formateurRows.length === 0
+    ? '<tr><td colspan="3" class="empty-row">Aucune formation pour le moment</td></tr>'
+    : formateurRows.map(f => `
+      <tr>
+        <td>${escapeHtml(f.nom)}</td>
+        <td>${f.formations}</td>
+        <td>${f.participants}</td>
+      </tr>`).join('');
+
+  const agentBody = document.getElementById('formation-par-agent-body');
+  const agentRows = Object.values(parAgent).sort((a, b) => b.suivies - a.suivies);
+  agentBody.innerHTML = agentRows.length === 0
+    ? '<tr><td colspan="5" class="empty-row">Aucun participant renseigné pour le moment (ancien format de formations sans liste de participants)</td></tr>'
+    : agentRows.map(a => `
+      <tr>
+        <td>${escapeHtml(a.nom)}</td>
+        <td>${a.suivies}</td>
+        <td>${a.valide || 0}</td>
+        <td>${a.echoue || 0}</td>
+        <td>${a.en_attente || 0}</td>
+      </tr>`).join('');
 }
 
 initThemeToggle();
