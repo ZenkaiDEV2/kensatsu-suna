@@ -158,12 +158,16 @@
                 <ul id="plainte-plaignant-results" class="search-results hidden"></ul>
                 <div id="plainte-plaignant-grade" class="article-preview hidden"></div>
 
-                <div class="form-label">Accusé(s) (optionnel — plusieurs possibles)</div>
+                <div class="form-label">Accusé(s) — agents et/ou sections (optionnel)</div>
                 <div class="article-search-wrap">
                   <svg class="article-search-ico" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
                   <input type="text" id="plainte-accuse-search" placeholder="Rechercher un accusé parmi les ninjas puis l'ajouter..." maxlength="80" autocomplete="off">
                 </div>
                 <ul id="plainte-accuse-results" class="search-results hidden"></ul>
+                <div class="infraction-meta" style="margin:10px 0 4px;">Ou porter plainte contre une section :</div>
+                <select id="plainte-section-select">
+                  <option value="">Choisir une section à ajouter...</option>
+                </select>
                 <div id="plainte-accuses-selected" class="infraction-badges"></div>
 
                 <div class="form-label">Moment des faits</div>
@@ -653,6 +657,6 @@
 
 </script>
   <script src="common.js?v=26"></script>
-  <script src="app.js?v=28"></script>
+  <script src="app.js?v=31"></script>
 </body>
 </html>
